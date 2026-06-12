@@ -1,0 +1,40 @@
+{% extends "base.html" %}
+{% block title %}All Clusters — HPC Portal{% endblock %}
+{% block content %}
+<div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:20px;">
+  <h1 style="font-size:1.4rem; color:#f0f6fc;">Clusters</h1>
+  <div style="display:flex; gap:12px; font-size:0.85rem;">
+    <span class="badge badge-green">{{ summary.healthy }} healthy</span>
+    <span class="badge badge-yellow">{{ summary.degraded }} degraded</span>
+    <span class="badge badge-red">{{ summary.unreachable }} unreachable</span>
+  </div>
+</div>
+<div class="card" style="padding:0;">
+  <table>
+    <thead><tr>
+      <th>Cluster</th><th>Location</th><th>Level</th>
+      <th>Status</th><th>Nodes</th><th>Drained</th><th>Down</th><th>Last Seen</th>
+    </tr></thead>
+    <tbody>
+    {% for c in clusters %}
+    <tr>
+      <td><a href="/cluster/{{ c.name }}">{{ c.display_name or c.name }}</a></td>
+      <td style="color:#8b949e;">{{ c.location or '—' }}</td>
+      <td>{{ c.support_level or '—' }}</td>
+      <td>
+        {% if c.status == 'healthy' %}<span class="badge badge-green">healthy</span>
+        {% elif c.status == 'degraded' %}<span class="badge badge-yellow">degraded</span>
+        {% else %}<span class="badge badge-red">{{ c.status or 'unknown' }}</span>{% endif %}
+      </td>
+      <td>{{ c.total_nodes or 0 }}</td>
+      <td>{% if c.drained_nodes %}<span style="color:#d29922;">{{ c.drained_nodes }}</span>{% else %}0{% endif %}</td>
+      <td>{% if c.down_nodes %}<span style="color:#f85149;">{{ c.down_nodes }}</span>{% else %}0{% endif %}</td>
+      <td style="color:#8b949e;">{{ c.age }}</td>
+    </tr>
+    {% else %}
+    <tr><td colspan="8" style="text-align:center; color:#8b949e; padding:32px;">No clusters collected yet. Run <code>python collect.py</code>.</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endblock %}

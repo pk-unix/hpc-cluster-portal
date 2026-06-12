@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+venv/
+.venv/
+portal.db
+auth/teleport_ssh.config
+auth/.credentials
+clusters.yaml
+logs/
+*.log

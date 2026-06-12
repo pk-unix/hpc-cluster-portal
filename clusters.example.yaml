@@ -1,0 +1,37 @@
+# clusters.yaml — HPC Cluster Portal topology
+# Copy this to clusters.yaml and fill in your values.
+
+username: your-username
+
+clusters:
+
+  # ── Teleport-connected cluster ──────────────────────────────────────────────
+  gpu-cluster-01:
+    display_name: "GPU Cluster 01"
+    support_level: P1
+    location: "US East"
+    connection: teleport
+    teleport_proxy: "your-teleport-proxy.example.com"
+    teleport_cluster: "gpu-cluster-01"
+    nodes:
+      head:
+        - hostname: head01.gpu-cluster-01.example.com
+      login:
+        - hostname: login01.gpu-cluster-01.example.com
+        - hostname: login02.gpu-cluster-01.example.com
+      slurm_ctl:
+        - hostname: slurmctld.gpu-cluster-01.example.com
+
+  # ── Direct SSH cluster ───────────────────────────────────────────────────────
+  gpu-cluster-02:
+    display_name: "GPU Cluster 02"
+    support_level: P2
+    location: "US West"
+    connection: ssh
+    nodes:
+      head:
+        - hostname: head01.gpu-cluster-02.example.com
+          ip: 10.0.1.10
+      login:
+        - hostname: login01.gpu-cluster-02.example.com
+          ip: 10.0.1.11

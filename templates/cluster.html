@@ -1,0 +1,88 @@
+{% extends "base.html" %}
+{% block title %}{{ name }} — HPC Portal{% endblock %}
+{% block content %}
+<div style="margin-bottom:16px;">
+  <a href="/" style="color:#8b949e; font-size:0.85rem;">← All Clusters</a>
+</div>
+<div style="display:flex; justify-content:space-between; align-items:flex-start; margin-bottom:20px;">
+  <div>
+    <h1 style="font-size:1.4rem; color:#f0f6fc;">{{ cluster.display_name or name }}</h1>
+    <div style="color:#8b949e; font-size:0.85rem; margin-top:4px;">
+      {{ cluster.location }} · {{ cluster.connection }} · updated {{ cluster.age }}
+    </div>
+  </div>
+  <div style="display:flex; gap:8px; align-items:center;">
+    {% if cluster.status == 'healthy' %}<span class="badge badge-green">healthy</span>
+    {% elif cluster.status == 'degraded' %}<span class="badge badge-yellow">degraded</span>
+    {% else %}<span class="badge badge-red">{{ cluster.status }}</span>{% endif %}
+    <form method="POST" action="/cluster/{{ name }}/refresh" style="margin:0;">
+      <button type="submit" style="background:#21262d; border:1px solid #30363d; color:#c9d1d9; padding:4px 12px; border-radius:4px; cursor:pointer;">↻ Refresh</button>
+    </form>
+  </div>
+</div>
+
+<!-- Tabs -->
+<div style="display:flex; gap:0; margin-bottom:20px; border-bottom:1px solid #30363d;">
+  {% for t, label in [('overview','Overview'),('nodes','Nodes ('+cluster.total_nodes|string+')'),('drained','Drained ('+cluster.drained_nodes|string+')')] %}
+  <a href="?tab={{ t }}" style="padding:8px 16px; font-size:0.9rem; border-bottom:2px solid {% if tab==t %}#58a6ff{% else %}transparent{% endif %}; color:{% if tab==t %}#f0f6fc{% else %}#8b949e{% endif %};">{{ label }}</a>
+  {% endfor %}
+</div>
+
+{% if tab == 'overview' %}
+<div style="display:grid; grid-template-columns:repeat(4,1fr); gap:12px; margin-bottom:20px;">
+  {% for label, val, color in [('Total Nodes', cluster.total_nodes, '#c9d1d9'), ('Healthy', cluster.healthy_nodes, '#3fb950'), ('Drained', cluster.drained_nodes, '#d29922'), ('Down', cluster.down_nodes, '#f85149')] %}
+  <div class="card" style="text-align:center;">
+    <div style="font-size:2rem; font-weight:700; color:{{ color }};">{{ val or 0 }}</div>
+    <div style="color:#8b949e; font-size:0.8rem; margin-top:4px;">{{ label }}</div>
+  </div>
+  {% endfor %}
+</div>
+{% if conn.steps %}
+<div class="card">
+  <div style="font-size:0.85rem; color:#8b949e; margin-bottom:12px;">CONNECTION</div>
+  {% for label, cmd in conn.steps %}
+  <div style="margin-bottom:12px;">
+    <div style="color:#8b949e; font-size:0.8rem; margin-bottom:4px;">{{ label }}</div>
+    <code style="display:block; background:#0d1117; padding:8px 12px; border-radius:4px; font-size:0.8rem; color:#79c0ff;">{{ cmd }}</code>
+  </div>
+  {% endfor %}
+</div>
+{% endif %}
+
+{% elif tab == 'nodes' %}
+<div class="card" style="padding:0;">
+  <table>
+    <thead><tr><th>Node</th><th>BCM State</th><th>SLURM State</th><th>Partitions</th></tr></thead>
+    <tbody>
+    {% for n in nodes %}
+    <tr>
+      <td>{{ n.name }}</td>
+      <td>{% if n.bcm_state == 'UP' %}<span style="color:#3fb950;">UP</span>{% elif n.bcm_state %}<span style="color:#f85149;">{{ n.bcm_state }}</span>{% else %}—{% endif %}</td>
+      <td>{% if 'drain' in (n.slurm_state or '') %}<span style="color:#d29922;">{{ n.slurm_state }}</span>{% elif n.slurm_state %}<span style="color:#3fb950;">{{ n.slurm_state }}</span>{% else %}—{% endif %}</td>
+      <td style="color:#8b949e;">{{ n.partitions or '—' }}</td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</div>
+
+{% elif tab == 'drained' %}
+<div class="card" style="padding:0;">
+  <table>
+    <thead><tr><th>Node</th><th>SLURM State</th><th>Reason</th><th>Since</th></tr></thead>
+    <tbody>
+    {% for n in drained %}
+    <tr>
+      <td>{{ n.name }}</td>
+      <td><span style="color:#d29922;">{{ n.slurm_state }}</span></td>
+      <td style="color:#8b949e; max-width:400px; white-space:pre-wrap;">{{ n.reason or '—' }}</td>
+      <td style="color:#8b949e;">{{ n.reason_time or '—' }}</td>
+    </tr>
+    {% else %}
+    <tr><td colspan="4" style="text-align:center; color:#8b949e; padding:24px;">No drained nodes.</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endif %}
+{% endblock %}
