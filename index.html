@@ -29,6 +29,27 @@ th{color:var(--muted);font-weight:600}
 a{color:var(--accent2)}
 footer{border-top:1px solid var(--border);margin-top:60px;padding:28px 0;color:var(--muted);font-size:13px}
 .note{background:var(--panel2);border:1px solid var(--border);border-left:3px solid var(--accent);border-radius:6px;padding:12px 16px;margin:18px 0;font-size:14px;color:var(--muted)}
+
+.mock-window{border:1px solid var(--border);border-radius:10px;overflow:hidden;margin:20px 0;box-shadow:0 8px 30px rgba(0,0,0,.35)}
+.mock-titlebar{background:#1b222d;padding:9px 14px;display:flex;align-items:center;gap:7px;border-bottom:1px solid var(--border)}
+.mock-titlebar .dot{width:10px;height:10px;border-radius:50%;display:inline-block}
+.mock-titlebar .dot.r{background:#ff5f57}.mock-titlebar .dot.y{background:#febc2e}.mock-titlebar .dot.g{background:#28c840}
+.mock-url{margin-left:12px;color:var(--muted);font-size:12px;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+.mock-body{background:var(--panel);padding:18px}
+.mock-topbar{display:flex;align-items:center;gap:14px;margin-bottom:14px}
+.mock-project{color:var(--muted);font-size:13px}
+.mock-refresh{margin-left:auto;background:var(--panel2);border:1px solid var(--border);color:var(--text);border-radius:6px;padding:5px 12px;font-size:12px;cursor:default}
+.mock-table{width:100%;border-collapse:collapse;font-size:13px}
+.mock-table th{text-align:left;color:var(--muted);font-weight:600;padding:6px 10px;border-bottom:1px solid var(--border);font-size:11px;text-transform:uppercase;letter-spacing:.03em}
+.mock-table td{padding:9px 10px;border-bottom:1px solid var(--border);font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+.mock-muted{color:var(--muted);font-family:-apple-system,sans-serif!important}
+.mock-badge{font-family:-apple-system,sans-serif;font-weight:600;font-size:12px;border-radius:20px;padding:3px 10px}
+.mock-badge.ok{color:#4ee16b;background:rgba(78,225,107,.12)}
+.mock-badge.warn{color:#f2c14e;background:rgba(242,193,78,.12)}
+.mock-badge.err{color:#ff6b6b;background:rgba(255,107,107,.12)}
+.mock-badge.off{color:var(--muted);background:rgba(154,164,178,.12)}
+.mock-cmd{background:var(--code-bg);border:1px solid var(--border);color:var(--muted);border-radius:6px;padding:4px 10px;font-size:11px;cursor:default}
+.mock-footer-note{margin-top:12px;color:var(--muted);font-size:12px}
 </style>
 </head>
 <body>
@@ -36,10 +57,51 @@ footer{border-top:1px solid var(--border);margin-top:60px;padding:28px 0;color:v
 <div class="wrap">
 <div class="hero" id="top">
 <h1>hpc-cluster-portal</h1>
-<p>| Scheduling | cron / launchd |</p>
+<p>A lightweight, self-hosted Flask dashboard for monitoring multi-cluster HPC environments &mdash; SLURM node state, BCM health, drained nodes, and Teleport SSH access &mdash; backed by SQLite and a background poller.</p>
 </div>
 <div class="note">This is a Flask application &mdash; it requires a running server and cannot function as a static page. This page documents the architecture and source code; clone the repo to actually run it.</div>
 <div class="clone-box">git clone https://github.com/pk-unix/hpc-cluster-portal.git<br>cd hpc-cluster-portal</div>
+<h2>What it looks like</h2>
+<div class="mock-window">
+  <div class="mock-titlebar"><span class="dot r"></span><span class="dot y"></span><span class="dot g"></span><span class="mock-url">localhost:8081</span></div>
+  <div class="mock-body">
+    <div class="mock-topbar">
+      <strong>HPC Cluster Portal</strong>
+      <span class="mock-project">4 clusters · 3,847 nodes</span>
+      <button class="mock-refresh">↻ Refresh</button>
+    </div>
+    <table class="mock-table">
+      <tr><th>Cluster</th><th>Nodes</th><th>Drained</th><th>Down</th><th>SLURM</th><th>BCM</th><th></th></tr>
+      <tr>
+        <td>oci-nrt-cs-001</td><td>1024</td><td>3</td><td>0</td>
+        <td><span class="mock-badge ok">● up</span></td>
+        <td><span class="mock-badge ok">● healthy</span></td>
+        <td><button class="mock-cmd">tsh connect</button></td>
+      </tr>
+      <tr>
+        <td>gcp-iad-cs-001</td><td>896</td><td>12</td><td>2</td>
+        <td><span class="mock-badge warn">● degraded</span></td>
+        <td><span class="mock-badge ok">● healthy</span></td>
+        <td><button class="mock-cmd">tsh connect</button></td>
+      </tr>
+      <tr>
+        <td>aws-iad-cs-002</td><td>1215</td><td>0</td><td>0</td>
+        <td><span class="mock-badge ok">● up</span></td>
+        <td><span class="mock-badge ok">● healthy</span></td>
+        <td><button class="mock-cmd">tsh connect</button></td>
+      </tr>
+      <tr>
+        <td>oci-hsg-cs-001</td><td>712</td><td>4</td><td>1</td>
+        <td><span class="mock-badge ok">● up</span></td>
+        <td><span class="mock-badge err">● unreachable</span></td>
+        <td><button class="mock-cmd">tsh connect</button></td>
+      </tr>
+    </table>
+    <div class="mock-footer-note">3,847 nodes · 4 clusters · last collected 3 min ago</div>
+  </div>
+</div>
+<p class="note">This is an illustrative mockup of the dashboard UI (the app needs a running Flask server + real cluster access to produce live data) &mdash; built to show what the tool looks like without requiring you to stand it up first.</p>
+
 <h2>Source</h2>
 <h3>app.py</h3>
 <pre><code class="language-python">#!/usr/bin/env python3
