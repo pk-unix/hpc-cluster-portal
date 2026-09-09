@@ -1,0 +1,834 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>hpc-cluster-portal</title>
+<style>
+:root{--bg:#0b0f14;--panel:#12171f;--panel2:#171d27;--border:#242c38;
+--text:#e6e9ee;--muted:#9aa4b2;--accent:#76b900;--accent2:#9fe870;--code-bg:#0d1219}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;line-height:1.65}
+.wrap{max-width:980px;margin:0 auto;padding:0 24px}
+header.top{position:sticky;top:0;z-index:10;background:var(--panel);border-bottom:1px solid var(--border);padding:14px 0}
+header.top .wrap{display:flex;align-items:center;justify-content:space-between}
+header.top a{color:var(--text);text-decoration:none;font-weight:700}
+.badge{background:var(--accent);color:#08130a;font-size:11px;font-weight:700;padding:3px 8px;border-radius:20px;margin-left:10px}
+.hero{padding:48px 0 16px}
+.hero h1{font-size:2.2rem;margin:.2em 0}
+.hero p{color:var(--muted);font-size:1.1rem;max-width:760px}
+.clone-box{background:var(--code-bg);border:1px solid var(--border);border-radius:8px;padding:14px 18px;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14px;overflow-x:auto;margin:18px 0}
+h2{color:var(--accent2);border-bottom:1px solid var(--border);padding-bottom:8px;margin-top:44px}
+h3{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:var(--text);font-size:1.05rem;margin-top:28px}
+h3 .purpose{color:var(--muted);font-family:-apple-system,sans-serif;font-weight:400;font-size:.9rem;display:block;margin-top:4px}
+pre{background:var(--code-bg);border:1px solid var(--border);border-radius:8px;padding:16px;overflow-x:auto;font-size:13px}
+code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+table{width:100%;border-collapse:collapse;margin:16px 0}
+th,td{text-align:left;padding:8px 12px;border-bottom:1px solid var(--border);font-size:14px}
+th{color:var(--muted);font-weight:600}
+a{color:var(--accent2)}
+footer{border-top:1px solid var(--border);margin-top:60px;padding:28px 0;color:var(--muted);font-size:13px}
+.note{background:var(--panel2);border:1px solid var(--border);border-left:3px solid var(--accent);border-radius:6px;padding:12px 16px;margin:18px 0;font-size:14px;color:var(--muted)}
+</style>
+</head>
+<body>
+<header class="top"><div class="wrap"><a href="#top">hpc-cluster-portal</a><span class="badge">pk-unix</span></div></header>
+<div class="wrap">
+<div class="hero" id="top">
+<h1>hpc-cluster-portal</h1>
+<p>| Scheduling | cron / launchd |</p>
+</div>
+<div class="note">This is a Flask application &mdash; it requires a running server and cannot function as a static page. This page documents the architecture and source code; clone the repo to actually run it.</div>
+<div class="clone-box">git clone https://github.com/pk-unix/hpc-cluster-portal.git<br>cd hpc-cluster-portal</div>
+<h2>Source</h2>
+<h3>app.py</h3>
+<pre><code class="language-python">#!/usr/bin/env python3
+"""
+app.py — HPC Cluster Portal (Flask).
+
+Read-only dashboard for multi-cluster SLURM + BCM health monitoring.
+Cluster topology comes from clusters.yaml; live state is cached in SQLite
+by collect.py (background poller) and refreshable on demand.
+
+Routes:
+  GET  /                        all clusters + health summary
+  GET  /cluster/&lt;name&gt;          one cluster detail (overview / nodes / drained tabs)
+  POST /cluster/&lt;name&gt;/refresh  live re-collect via SSH
+  GET  /healthz                 liveness probe
+"""
+from __future__ import annotations
+
+import json
+import datetime
+import threading
+import subprocess
+from flask import Flask, render_template, request, redirect, url_for, jsonify, flash
+
+import db
+import cluster_client as cc
+
+app = Flask(__name__)
+app.secret_key = "hpc-portal-local"
+
+PORT = int(__import__("os").environ.get("PORT", 8081))
+
+
+# ── helpers ───────────────────────────────────────────────────────────────────
+
+def _age(ts: str | None) -&gt; str:
+    if not ts:
+        return "never"
+    try:
+        dt = datetime.datetime.strptime(ts, "%Y-%m-%d %H:%M:%S")
+        secs = (datetime.datetime.now() - dt).total_seconds()
+        if secs &lt; 60:
+            return f"{int(secs)}s ago"
+        if secs &lt; 3600:
+            return f"{int(secs/60)}m ago"
+        return f"{int(secs/3600)}h ago"
+    except Exception:
+        return ts
+
+
+def connection_info(name: str, host: dict) -&gt; dict:
+    """Build 'how to connect' steps for one cluster."""
+    conn = host.get("connection", "")
+    proxy = host.get("teleport_proxy", "")
+    label = host.get("teleport_cluster", name)
+    user = cc.get_username()
+
+    steps: list[tuple[str, str]] = []
+    if conn == "teleport":
+        steps.append(("1. Log in to the Teleport proxy (once per session)",
+                      f"tsh login --proxy={proxy} --auth=entra {proxy}"))
+        steps.append(("2. List cluster nodes",
+                      f"tsh ls cluster={label}"))
+        steps.append(("3. SSH to a node",
+                      f"tsh ssh {user}@cluster={label},hostname=&lt;node&gt;"))
+    elif conn == "ssh":
+        nodes = host.get("nodes", {})
+        head_ip = (nodes.get("head") or [{}])[0].get("ip", "&lt;head-ip&gt;")
+        steps.append(("1. SSH directly to head node",
+                      f"ssh {user}@{head_ip}"))
+        steps.append(("2. Check SLURM state",
+                      f"sinfo -R"))
+
+    return {"connection": conn, "steps": steps}
+
+
+# ── routes ────────────────────────────────────────────────────────────────────
+
+@app.route("/")
+def index():
+    clusters = db.all_clusters()
+    summary = {
+        "total": len(clusters),
+        "healthy": sum(1 for c in clusters if c["status"] == "healthy"),
+        "degraded": sum(1 for c in clusters if c["status"] == "degraded"),
+        "unreachable": sum(1 for c in clusters if c["status"] == "unreachable"),
+    }
+    for c in clusters:
+        c["age"] = _age(c.get("last_seen"))
+    return render_template("index.html", clusters=clusters, summary=summary)
+
+
+@app.route("/cluster/&lt;name&gt;")
+def cluster_detail(name: str):
+    c = db.get_cluster(name)
+    if not c:
+        flash(f"Cluster '{name}' not found.", "error")
+        return redirect(url_for("index"))
+
+    hosts = cc.load_hosts()
+    host = hosts.get("clusters", {}).get(name, {})
+    conn = connection_info(name, host)
+
+    nodes = db.get_nodes(name)
+    drained = [n for n in nodes if n.get("drained")]
+    down = [n for n in nodes if n.get("down") and not n.get("drained")]
+
+    tab = request.args.get("tab", "overview")
+    c["age"] = _age(c.get("last_seen"))
+    return render_template("cluster.html", cluster=c, nodes=nodes,
+                           drained=drained, down=down, conn=conn,
+                           tab=tab, name=name)
+
+
+@app.route("/cluster/&lt;name&gt;/refresh", methods=["POST"])
+def cluster_refresh(name: str):
+    hosts = cc.load_hosts()
+    cluster = hosts.get("clusters", {}).get(name)
+    if not cluster:
+        return jsonify({"error": "unknown cluster"}), 404
+
+    def _bg():
+        try:
+            res = cc.collect_cluster(name, cluster)
+            db.save_cluster(res)
+        except Exception as e:
+            db.log_run(name, datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                       False, f"refresh error: {e}")
+
+    threading.Thread(target=_bg, daemon=True).start()
+    flash(f"Refresh started for {name}.", "info")
+    return redirect(url_for("cluster_detail", name=name))
+
+
+@app.route("/healthz")
+def healthz():
+    return jsonify({"status": "ok", "ts": datetime.datetime.now().isoformat()})
+
+
+if __name__ == "__main__":
+    db.init_db()
+    print(f"HPC Cluster Portal → http://localhost:{PORT}")
+    app.run(host="0.0.0.0", port=PORT, debug=False)
+</code></pre>
+<h3>cluster_client.py</h3>
+<pre><code class="language-python">#!/usr/bin/env python3
+"""
+cluster_client.py — SSH-based cluster health collector.
+
+Supports two connection modes (set per-cluster in clusters.yaml):
+  teleport  — routes via `tsh` ProxyCommand in SSH config
+  ssh       — direct SSH with key or password auth
+
+Collects:
+  * Node names + BCM state  via  cmsh device list  (head node)
+  * SLURM node state        via  sinfo -R           (login / slurm-ctl node)
+  * Drained node reasons    via  sinfo -R -o        (login node)
+"""
+from __future__ import annotations
+
+import os
+import re
+import subprocess
+import datetime
+from pathlib import Path
+
+import yaml
+
+ROOT = Path(__file__).parent
+HOSTS_FILE = ROOT / "clusters.yaml"
+TELEPORT_SSH_CONFIG = ROOT / "auth" / "teleport_ssh.config"
+
+SSH_TIMEOUT = 30
+CMD_TIMEOUT = 90
+
+_SSH_BASE = [
+    "ssh",
+    "-o", "StrictHostKeyChecking=no",
+    "-o", "BatchMode=yes",
+    "-o", "UserKnownHostsFile=/dev/null",
+    "-o", "LogLevel=ERROR",
+    "-o", f"ConnectTimeout={SSH_TIMEOUT}",
+]
+
+
+def load_hosts() -&gt; dict:
+    with open(HOSTS_FILE) as f:
+        return yaml.safe_load(f)
+
+
+def cluster_list() -&gt; list[tuple[str, dict]]:
+    data = load_hosts()
+    return [(n, c) for n, c in data.get("clusters", {}).items()
+            if not c.get("ignore")]
+
+
+def get_username() -&gt; str:
+    return load_hosts().get("username", os.environ.get("USER", "hpcadmin"))
+
+
+def _ssh(host: str, cmd: str, use_teleport_config: bool = False) -&gt; str:
+    args = list(_SSH_BASE)
+    if use_teleport_config and TELEPORT_SSH_CONFIG.exists():
+        args += ["-F", str(TELEPORT_SSH_CONFIG)]
+    args += [host, cmd]
+    result = subprocess.run(args, capture_output=True, text=True, timeout=CMD_TIMEOUT)
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr.strip()[:300] or f"exit {result.returncode}")
+    return result.stdout
+
+
+def _pick_node(host: dict, *types: str) -&gt; dict:
+    nodes = host.get("nodes") or {}
+    for t in types:
+        for n in nodes.get(t, []) or []:
+            if n.get("hostname") or n.get("ip"):
+                return n
+    return {}
+
+
+def _collect_bcm(name: str, host: dict, user: str, teleport: bool) -&gt; tuple[list[dict], str, str]:
+    """Run `cmsh device list` on the head node. Returns (node_list, status, via)."""
+    head = _pick_node(host, "head")
+    addr = head.get("hostname") or head.get("ip")
+    if not addr:
+        return [], "no-head", ""
+    target = f"{user}@{name}-head" if teleport else f"{user}@{addr}"
+    try:
+        out = _ssh(target, "echo cmsh device list | cmsh -q 2&gt;/dev/null || true",
+                   use_teleport_config=teleport)
+        nodes = _parse_cmsh(out)
+        return nodes, "ok", addr
+    except Exception as e:
+        return [], f"error: {e}", addr
+
+
+def _parse_cmsh(output: str) -&gt; list[dict]:
+    nodes = []
+    for line in output.splitlines():
+        parts = line.split()
+        if len(parts) &gt;= 2:
+            nodes.append({"name": parts[0], "bcm_state": parts[1].upper()})
+    return nodes
+
+
+def _collect_slurm(name: str, host: dict, user: str, teleport: bool) -&gt; tuple[dict, str, str]:
+    """Run `sinfo -R` on a login/slurm-ctl node. Returns (node_map, status, via)."""
+    login = _pick_node(host, "login", "slurm_ctl")
+    addr = login.get("hostname") or login.get("ip")
+    if not addr:
+        return {}, "no-login", ""
+    target = f"{user}@{name}-login" if teleport else f"{user}@{addr}"
+    try:
+        out = _ssh(target, "sinfo -R --noheader -o '%N|%T|%E' 2&gt;/dev/null",
+                   use_teleport_config=teleport)
+        node_map = _parse_sinfo(out)
+        return node_map, "ok", addr
+    except Exception as e:
+        return {}, f"error: {e}", addr
+
+
+def _parse_sinfo(output: str) -&gt; dict[str, dict]:
+    node_map = {}
+    for line in output.splitlines():
+        parts = line.strip().split("|")
+        if len(parts) &lt; 2:
+            continue
+        nodelist, state = parts[0], parts[1]
+        reason = parts[2] if len(parts) &gt; 2 else ""
+        drained = "drain" in state.lower()
+        down = state.lower() in ("down", "down*", "fail")
+        node_map[nodelist] = {
+            "slurm_state": state,
+            "drained": drained,
+            "down": down,
+            "reason": reason,
+        }
+    return node_map
+
+
+def collect_cluster(name: str, host: dict) -&gt; dict:
+    """Collect full health snapshot for one cluster."""
+    user = get_username()
+    teleport = host.get("connection") == "teleport"
+    now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    bcm_nodes, cmsh_status, cmsh_via = _collect_bcm(name, host, user, teleport)
+    slurm_map, slurm_status, slurm_via = _collect_slurm(name, host, user, teleport)
+
+    # Merge BCM + SLURM node state
+    merged: dict[str, dict] = {}
+    for n in bcm_nodes:
+        merged[n["name"]] = {
+            "cluster": name, "name": n["name"],
+            "bcm_state": n["bcm_state"],
+            "slurm_state": None, "drained": False, "down": False,
+            "reason": None, "reason_time": None,
+        }
+    for nodelist, s in slurm_map.items():
+        for node in _expand_nodelist(nodelist):
+            if node not in merged:
+                merged[node] = {"cluster": name, "name": node, "bcm_state": None}
+            merged[node].update({
+                "slurm_state": s["slurm_state"],
+                "drained": s["drained"],
+                "down": s["down"],
+                "reason": s["reason"],
+                "reason_time": None,
+            })
+
+    nodes = list(merged.values())
+    drained = sum(1 for n in nodes if n.get("drained"))
+    down = sum(1 for n in nodes if n.get("down"))
+    bcm_up = sum(1 for n in nodes if n.get("bcm_state") == "UP")
+    bcm_down = sum(1 for n in nodes if n.get("bcm_state") == "DOWN")
+
+    reachable = cmsh_status == "ok" or slurm_status == "ok"
+    status = "unreachable" if not reachable else (
+        "degraded" if drained &gt; 0 or down &gt; 0 else "healthy"
+    )
+
+    return {
+        "name": name,
+        "display_name": host.get("display_name", name),
+        "support_level": host.get("support_level", ""),
+        "location": host.get("location", ""),
+        "connection": host.get("connection", ""),
+        "status": status,
+        "total_nodes": len(nodes),
+        "drained_nodes": drained,
+        "down_nodes": down,
+        "healthy_nodes": len(nodes) - drained - down,
+        "bcm_up": bcm_up,
+        "bcm_down": bcm_down,
+        "cmsh_status": cmsh_status,
+        "cmsh_via": cmsh_via,
+        "slurm_status": slurm_status,
+        "slurm_via": slurm_via,
+        "slurm_summary": f"{len(nodes)} nodes, {drained} drained, {down} down",
+        "last_seen": now,
+        "nodes": nodes,
+    }
+
+
+def _expand_nodelist(nodelist: str) -&gt; list[str]:
+    """Expand SLURM nodelist like node[01-03] → ['node01','node02','node03']."""
+    m = re.match(r"^(.+?)\[(.+)\]$", nodelist)
+    if not m:
+        return [nodelist]
+    prefix, spec = m.group(1), m.group(2)
+    result = []
+    for part in spec.split(","):
+        if "-" in part:
+            lo, hi = part.split("-", 1)
+            w = len(lo)
+            result += [f"{prefix}{i:0{w}d}" for i in range(int(lo), int(hi) + 1)]
+        else:
+            result.append(f"{prefix}{part}")
+    return result
+</code></pre>
+<h3>clusters.example.yaml</h3>
+<pre><code class="language-yaml"># clusters.yaml — HPC Cluster Portal topology
+# Copy this to clusters.yaml and fill in your values.
+
+username: your-username
+
+clusters:
+
+  # ── Teleport-connected cluster ──────────────────────────────────────────────
+  gpu-cluster-01:
+    display_name: "GPU Cluster 01"
+    support_level: P1
+    location: "US East"
+    connection: teleport
+    teleport_proxy: "your-teleport-proxy.example.com"
+    teleport_cluster: "gpu-cluster-01"
+    nodes:
+      head:
+        - hostname: head01.gpu-cluster-01.example.com
+      login:
+        - hostname: login01.gpu-cluster-01.example.com
+        - hostname: login02.gpu-cluster-01.example.com
+      slurm_ctl:
+        - hostname: slurmctld.gpu-cluster-01.example.com
+
+  # ── Direct SSH cluster ───────────────────────────────────────────────────────
+  gpu-cluster-02:
+    display_name: "GPU Cluster 02"
+    support_level: P2
+    location: "US West"
+    connection: ssh
+    nodes:
+      head:
+        - hostname: head01.gpu-cluster-02.example.com
+          ip: 10.0.1.10
+      login:
+        - hostname: login01.gpu-cluster-02.example.com
+          ip: 10.0.1.11
+</code></pre>
+<h3>collect.py</h3>
+<pre><code class="language-python">#!/usr/bin/env python3
+"""
+collect.py — Background poller for HPC Cluster Portal.
+
+Run by cron or launchd every N minutes. Collects health from all clusters
+defined in clusters.yaml and stores results in SQLite.
+
+Usage:
+    python collect.py                       # all clusters
+    python collect.py --cluster mycluster   # one cluster
+    python collect.py --parallel 4          # concurrent collection
+"""
+from __future__ import annotations
+
+import sys
+import time
+import argparse
+import datetime
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+import db
+import cluster_client as cc
+
+GREEN, RED, YEL, CYAN, RST = "\033[92m", "\033[91m", "\033[93m", "\033[96m", "\033[0m"
+
+
+def collect_one(name: str, cluster: dict) -&gt; dict:
+    started = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    t0 = time.time()
+    try:
+        res = cc.collect_cluster(name, cluster)
+        db.save_cluster(res)
+        ok = res["status"] != "unreachable"
+        msg = (f"{res['status']} — {res['total_nodes']} nodes, "
+               f"{res['drained_nodes']} drained, {res['down_nodes']} down")
+        db.log_run(name, started, ok, msg)
+        color = GREEN if ok else RED
+        print(f"  {color}{name:&lt;25}{RST} {msg}  [{time.time()-t0:.0f}s]")
+        return res
+    except Exception as e:
+        db.log_run(name, started, False, f"exception: {e}")
+        print(f"  {RED}{name:&lt;25}{RST} EXCEPTION: {e}  [{time.time()-t0:.0f}s]")
+        return {"cluster": name, "status": "error"}
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Collect HPC cluster state into SQLite")
+    ap.add_argument("--cluster", help="Collect a single named cluster")
+    ap.add_argument("--parallel", type=int, default=1,
+                    help="Number of clusters to collect concurrently (default: 1)")
+    args = ap.parse_args()
+
+    db.init_db()
+    targets = cc.cluster_list()
+
+    if args.cluster:
+        targets = [(n, c) for n, c in targets if n == args.cluster]
+        if not targets:
+            print(f"{RED}No such cluster: {args.cluster}{RST}")
+            sys.exit(1)
+
+    print(f"{CYAN}Collecting {len(targets)} cluster(s) "
+          f"with {args.parallel} worker(s)…{RST}\n")
+
+    if args.parallel &gt; 1:
+        with ThreadPoolExecutor(max_workers=args.parallel) as ex:
+            futs = {ex.submit(collect_one, n, c): n for n, c in targets}
+            for f in as_completed(futs):
+                f.result()
+    else:
+        for n, c in targets:
+            collect_one(n, c)
+
+    print(f"\n{GREEN}Done.{RST}")
+
+
+if __name__ == "__main__":
+    main()
+</code></pre>
+<h3>db.py</h3>
+<pre><code class="language-python">#!/usr/bin/env python3
+"""db.py — SQLite cache for HPC Cluster Portal."""
+from __future__ import annotations
+
+import json
+import sqlite3
+import datetime
+from pathlib import Path
+
+ROOT = Path(__file__).parent
+DB_PATH = ROOT / "portal.db"
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS clusters (
+  name           TEXT PRIMARY KEY,
+  display_name   TEXT,
+  support_level  TEXT,
+  location       TEXT,
+  connection     TEXT,
+  status         TEXT,
+  total_nodes    INTEGER DEFAULT 0,
+  drained_nodes  INTEGER DEFAULT 0,
+  down_nodes     INTEGER DEFAULT 0,
+  healthy_nodes  INTEGER DEFAULT 0,
+  bcm_up         INTEGER DEFAULT 0,
+  bcm_down       INTEGER DEFAULT 0,
+  cmsh_status    TEXT,
+  cmsh_via       TEXT,
+  slurm_status   TEXT,
+  slurm_via      TEXT,
+  slurm_summary  TEXT,
+  last_seen      TEXT
+);
+
+CREATE TABLE IF NOT EXISTS nodes (
+  cluster       TEXT NOT NULL,
+  name          TEXT NOT NULL,
+  type          TEXT,
+  ip            TEXT,
+  bcm_state     TEXT,
+  slurm_state   TEXT,
+  partitions    TEXT,
+  drained       INTEGER DEFAULT 0,
+  down          INTEGER DEFAULT 0,
+  reason        TEXT,
+  reason_time   TEXT,
+  PRIMARY KEY (cluster, name)
+);
+CREATE INDEX IF NOT EXISTS idx_nodes_cluster ON nodes(cluster);
+
+CREATE TABLE IF NOT EXISTS run_log (
+  id        INTEGER PRIMARY KEY AUTOINCREMENT,
+  cluster   TEXT,
+  started   TEXT,
+  ok        INTEGER,
+  message   TEXT
+);
+"""
+
+
+def _conn():
+    c = sqlite3.connect(DB_PATH)
+    c.row_factory = sqlite3.Row
+    return c
+
+
+def init_db():
+    with _conn() as c:
+        c.executescript(SCHEMA)
+
+
+def save_cluster(data: dict):
+    nodes = data.pop("nodes", [])
+    with _conn() as c:
+        c.execute("""
+            INSERT OR REPLACE INTO clusters
+              (name,display_name,support_level,location,connection,status,
+               total_nodes,drained_nodes,down_nodes,healthy_nodes,
+               bcm_up,bcm_down,cmsh_status,cmsh_via,slurm_status,slurm_via,
+               slurm_summary,last_seen)
+            VALUES
+              (:name,:display_name,:support_level,:location,:connection,:status,
+               :total_nodes,:drained_nodes,:down_nodes,:healthy_nodes,
+               :bcm_up,:bcm_down,:cmsh_status,:cmsh_via,:slurm_status,:slurm_via,
+               :slurm_summary,:last_seen)
+        """, {**{k: None for k in ["display_name","support_level","location",
+                                    "connection","status","total_nodes","drained_nodes",
+                                    "down_nodes","healthy_nodes","bcm_up","bcm_down",
+                                    "cmsh_status","cmsh_via","slurm_status","slurm_via",
+                                    "slurm_summary","last_seen"]}, **data})
+        c.execute("DELETE FROM nodes WHERE cluster=?", (data["name"],))
+        for n in nodes:
+            c.execute("""
+                INSERT OR REPLACE INTO nodes
+                  (cluster,name,type,ip,bcm_state,slurm_state,partitions,drained,down,reason,reason_time)
+                VALUES
+                  (:cluster,:name,:type,:ip,:bcm_state,:slurm_state,:partitions,:drained,:down,:reason,:reason_time)
+            """, {**{"cluster":data["name"],"type":None,"ip":None,"bcm_state":None,
+                     "slurm_state":None,"partitions":None,"drained":0,"down":0,
+                     "reason":None,"reason_time":None}, **n})
+
+
+def all_clusters() -&gt; list[dict]:
+    with _conn() as c:
+        return [dict(r) for r in c.execute("SELECT * FROM clusters ORDER BY name")]
+
+
+def get_cluster(name: str) -&gt; dict | None:
+    with _conn() as c:
+        r = c.execute("SELECT * FROM clusters WHERE name=?", (name,)).fetchone()
+        return dict(r) if r else None
+
+
+def get_nodes(cluster: str) -&gt; list[dict]:
+    with _conn() as c:
+        return [dict(r) for r in
+                c.execute("SELECT * FROM nodes WHERE cluster=? ORDER BY name", (cluster,))]
+
+
+def log_run(cluster: str, started: str, ok: bool, msg: str):
+    with _conn() as c:
+        c.execute("INSERT INTO run_log (cluster,started,ok,message) VALUES (?,?,?,?)",
+                  (cluster, started, int(ok), msg))
+</code></pre>
+<h3>gen_ssh_config.py</h3>
+<pre><code class="language-python">#!/usr/bin/env python3
+"""
+gen_ssh_config.py — Generate Teleport SSH config for the portal.
+
+Reads teleport_cluster labels from clusters.yaml and writes
+auth/teleport_ssh.config — one ProxyCommand block per cluster.
+The portal uses `ssh -F` to route through this file, leaving
+~/.ssh/config untouched.
+
+Run after editing clusters.yaml:
+    python gen_ssh_config.py
+"""
+from __future__ import annotations
+
+import shutil
+from pathlib import Path
+
+import yaml
+
+ROOT = Path(__file__).parent
+HOSTS_FILE = ROOT / "clusters.yaml"
+OUT = ROOT / "auth" / "teleport_ssh.config"
+
+
+def build(proxy: str, user: str, tsh: str) -&gt; str:
+    data = yaml.safe_load(open(HOSTS_FILE))
+    known_hosts = "~/.tsh/known_hosts"
+    identity = f"~/.tsh/keys/{proxy}/{user}"
+    cert = f"~/.tsh/keys/{proxy}/{user}-ssh/{proxy}-cert.pub"
+
+    lines = [
+        "# AUTO-GENERATED by gen_ssh_config.py — do not edit by hand.",
+        f"# Teleport ProxyCommand config (proxy: {proxy})",
+        "",
+    ]
+    for name, c in data.get("clusters", {}).items():
+        if c.get("connection") != "teleport" or c.get("ignore"):
+            continue
+        label = c.get("teleport_cluster", name)
+        proxycmd = (f"{tsh} proxy ssh --cluster={proxy} --proxy={proxy}:443 "
+                    f"%r@cluster={label},hostname=%h")
+        lines += [
+            f"# {name}  →  {label}",
+            f"Host {name}-*",
+            f"  ProxyCommand {proxycmd}",
+            f"  UserKnownHostsFile {known_hosts}",
+            f"  IdentityFile {identity}",
+            f"  CertificateFile {cert}",
+            f"  StrictHostKeyChecking no",
+            "",
+        ]
+    return "\n".join(lines)
+
+
+def main():
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--proxy", required=True, help="Teleport proxy hostname")
+    ap.add_argument("--user", required=True, help="Your username")
+    ap.add_argument("--tsh", default=shutil.which("tsh") or "tsh",
+                    help="Path to tsh binary")
+    args = ap.parse_args()
+
+    OUT.parent.mkdir(exist_ok=True)
+    content = build(args.proxy, args.user, args.tsh)
+    OUT.write_text(content)
+    print(f"Wrote {OUT}")
+
+
+if __name__ == "__main__":
+    main()
+</code></pre>
+<h3>run.sh</h3>
+<pre><code class="language-bash">#!/bin/bash
+# Quick-start script
+set -e
+[ ! -d venv ] &amp;&amp; python3 -m venv venv
+venv/bin/pip install -q -r requirements.txt
+[ ! -f clusters.yaml ] &amp;&amp; cp clusters.example.yaml clusters.yaml &amp;&amp; echo "Edit clusters.yaml before proceeding."
+venv/bin/python app.py
+</code></pre>
+<h2>Full README</h2>
+<pre><code># HPC Cluster Portal
+
+A lightweight, self-hosted Flask dashboard for monitoring multi-cluster HPC environments — SLURM node state, BCM health, drained nodes, and Teleport SSH access — backed by SQLite and a background poller.
+
+![Python](https://img.shields.io/badge/python-3.10+-blue) ![Flask](https://img.shields.io/badge/flask-3.0-green) ![SQLite](https://img.shields.io/badge/db-sqlite-lightgrey)
+
+---
+
+## What it does
+
+- **Multi-cluster overview** — see all clusters at a glance: healthy / degraded / unreachable
+- **Per-cluster detail** — total nodes, drained count, down count, BCM + SLURM state per node
+- **Drained node audit** — reason strings and timestamps for every drained node
+- **Live refresh** — re-collect a cluster on demand from the UI (or via cron)
+- **Teleport SSH integration** — generates a dedicated `ssh -F` config from your cluster YAML so the portal's SSH layer never touches `~/.ssh/config`
+- **Connection guide** — per-cluster copy-pasteable `tsh` / `ssh` commands in the UI
+
+## Architecture
+
+```
+clusters.yaml          ← topology: hostnames, IPs, connection type
+     │
+     ▼
+collect.py  (cron / launchd)
+     │  SSH → cmsh device list  (BCM node state)
+     │  SSH → sinfo -R          (SLURM drain/down state)
+     ▼
+portal.db   (SQLite — one snapshot per cluster)
+     │
+     ▼
+app.py  (Flask — port 8081)
+```
+
+## Quick start
+
+```bash
+git clone https://github.com/pk-unix/hpc-cluster-portal
+cd hpc-cluster-portal
+
+# 1. Configure your clusters
+cp clusters.example.yaml clusters.yaml
+$EDITOR clusters.yaml
+
+# 2. (Teleport clusters only) generate the SSH routing config
+python gen_ssh_config.py --proxy your-proxy.example.com --user yourusername
+
+# 3. Run an initial collection
+python collect.py --parallel 4
+
+# 4. Start the portal
+./run.sh
+# → http://localhost:8081
+```
+
+## Cron / launchd example
+
+```bash
+# /etc/cron.d/hpc-portal  — collect every 5 minutes
+*/5 * * * * hpcadmin /opt/hpc-portal/venv/bin/python /opt/hpc-portal/collect.py --parallel 4
+```
+
+## clusters.yaml format
+
+```yaml
+username: your-username
+
+clusters:
+  my-gpu-cluster:
+    display_name: "GPU Cluster (US-East)"
+    support_level: P1
+    location: "Ashburn, VA"
+    connection: teleport          # or: ssh
+    teleport_proxy: proxy.example.com
+    teleport_cluster: my-gpu-cluster
+    nodes:
+      head:
+        - hostname: head01.my-gpu-cluster.example.com
+      login:
+        - hostname: login01.my-gpu-cluster.example.com
+```
+
+## Requirements
+
+- Python 3.10+
+- `ssh` + optionally `tsh` (Teleport CLI) for Teleport-connected clusters
+- SLURM (`sinfo`) on login nodes
+- BCM / `cmsh` on head nodes (optional — portal works without it)
+
+## Stack
+
+| Layer | Tech |
+|---|---|
+| Backend | Python 3, Flask 3 |
+| Storage | SQLite (via stdlib `sqlite3`) |
+| SSH | subprocess + system `ssh` / `tsh` ProxyCommand |
+| Frontend | Vanilla HTML/CSS (no JS framework) |
+| Scheduling | cron / launchd |
+</code></pre>
+</div>
+<footer><div class="wrap">
+<a href="https://github.com/pk-unix/hpc-cluster-portal">View on GitHub</a> · © 2026 Pravin Kumar. All rights reserved.
+</div></footer>
+<script>document.addEventListener('contextmenu', function(e){ e.preventDefault(); });</script>
+</body>
+</html>
